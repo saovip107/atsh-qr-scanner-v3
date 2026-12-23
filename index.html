@@ -1,0 +1,95 @@
+<!doctype html><html lang="vi"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ATSH QR Scanner</title><meta name="referrer" content="no-referrer"><style> *{box-sizing:border-box}body{font:16px system-ui;background:#eef2f6;color:#172b42;margin:0}main{max-width:600px;margin:auto;padding:16px}header,section{padding:16px;border-radius:14px;margin-bottom:12px;background:white}header{background:#123e70;color:white}h1{margin:0;font-size:24px}button,label.upload{display:inline-block;background:#145ca3;color:white;border:0;border-radius:8px;padding:12px;margin:4px;font:inherit}button:disabled{opacity:.4}video{width:100%;display:block;max-height:55vh;object-fit:contain;background:#111}textarea{width:100%;min-height:100px}input[type=range]{width:100%}small{display:block}label.upload input{display:none}#preview{position:relative}#preview[hidden]{display:none}#guide{position:absolute;inset:25% 25%;border:2px solid #4ade80;pointer-events:none}#status{overflow-wrap:anywhere}button,label.upload{display:block;width:100%;margin:10px 0;text-align:center;padding:16px}button[hidden]{display:none}header{text-align:center}#return{display:block;background:#145ca3;color:white;text-align:center;padding:16px;border-radius:8px;text-decoration:none;margin:10px 0}#return[hidden]{display:none}</style><main><header><h1>ATSH QR Scanner</h1></header><section><div id="preview" hidden><video id="video" playsinline webkit-playsinline muted autoplay disablepictureinpicture disableremoteplayback></video><div id="guide"></div></div><p id="status" role="status">Đang tải bộ giải mã…</p><button id="start" disabled>Quét mã QR</button><label class="upload">Chụp mã QR CCCD<input id="capture" type="file" accept="image/*" capture="environment"></label><label class="upload">Chọn ảnh có sẵn<input id="photo" type="file" accept="image/*"></label><a id="return" hidden rel="noreferrer">Mở AppSheet</a></section></main><script src="./wechat-qr.js"></script><script src="./jsQR.js"></script><script type="module">
+const $=id=>document.getElementById(id),v=$('video'),status=t=>$('status').textContent=t;let wasm=null,native=null,stream=null,track=null,epoch=0,timer,lit=false,busy=false;const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{willReadFrequently:true});
+try{if(window.BarcodeDetector&&(await BarcodeDetector.getSupportedFormats()).includes('qr_code'))native=new BarcodeDetector({formats:['qr_code']})}catch{}
+// V3.0: local engines, initialized independently.
+let wechat=null;
+const base=new URL('./',document.baseURI).href;
+const enginesReady=Promise.allSettled([
+ (async()=>{const m=await import('./zxing/es/reader/index.js');m.setZXingModuleOverrides({locateFile:(p,pre)=>p.endsWith('.wasm')?new URL('zxing/zxing_reader.wasm',base).href:pre+p});await m.getZXingModule();wasm=m;})(),
+ (async()=>{const m=await createWeChatQR();if(m.init()!=='READY')throw Error('WeChat init');wechat=m;})()
+]);
+await enginesReady;
+v.addEventListener('webkitbeginfullscreen',exitVideo);$('start').disabled=false;status('Sẵn sàng ('+[wasm,wechat,typeof window.jsQR==='function'].filter(Boolean).length+'/3 Engine). Đưa QR vào khung xanh.');
+function exitVideo(){try{if(v.webkitDisplayingFullscreen)v.webkitExitFullscreen?.();}catch{}try{if(document.fullscreenElement)document.exitFullscreen?.().catch(()=>{});else if(document.webkitFullscreenElement)document.webkitExitFullscreen?.();}catch{}}
+function stop(){exitVideo();v.pause();$('preview').hidden=true;epoch++;clearTimeout(timer);stream?.getTracks().forEach(t=>t.stop());stream=null;track=null;v.srcObject=null;v.removeAttribute('src');v.load();lit=false;$('start').disabled=false;}
+// Internal version 3.0. Only fixed, approved destinations.
+const ROUTES={bve:{form:'DANH_SACH_BVE_Form',column:'scan_cccd'}};
+const target=new URLSearchParams(location.search).get('target')||'bve';
+const route=Object.hasOwn(ROUTES,target)?ROUTES[target]:null;
+let pending=null;
+function reset(){pending=null;$('return').hidden=true;$('return').removeAttribute('href');}
+function found(text,engine){stop();exitVideo();requestAnimationFrame(exitVideo);if(!route){status('Chức năng chưa được cấu hình.');return;}const defaults=JSON.stringify({[route.column]:text});pending='https://www.appsheet.com/start/8d514133-e91f-4219-ba5a-1f5f0712d01d#view='+encodeURIComponent(route.form)+'&defaults='+encodeURIComponent(defaults);status('Quét thành công. Nhấn Mở AppSheet để tự động điền thông tin.');$('return').href=pending;$('return').hidden=false;}
+// Use a real user-activated hyperlink, not a scripted redirect, to preserve iOS app-link handling.
+function validQR(t){return typeof t==='string'&&/^\d{12}\|/.test(t)&&t.split('|').length>=7;}
+async function decode(data,token,fast=false){if(token!==epoch)return null;if(wasm){try{const r=await wasm.readBarcodes(data,{formats:['QRCode'],tryHarder:!fast,tryRotate:!fast,tryInvert:!fast,maxNumberOfSymbols:1});if(validQR(r[0]?.text)&&!r[0].error)return [r[0].text,'ZXing WASM'];}catch{/* keep decoder available for subsequent frames */}}if(token!==epoch)return null;if(wechat&&!fast){try{const r=wechat.decode(data.data,data.width,data.height,true);const hits=[...new Set(r.filter(validQR))];if(hits.length===1)return [hits[0],'WeChat WASM'];}catch{}}if(window.jsQR&&(!fast||!wasm||liveCount%3===0)){const r=jsQR(data.data,data.width,data.height,{inversionAttempts:fast?'dontInvert':'attemptBoth'});if(validQR(r?.data))return [r.data,'jsQR'];}return null;}
+// V2.7: fresh live frames, targeted crops and multiple local image transforms.
+function enhance(d,mode){const w=d.width,h=d.height,n=w*h,g=new Uint8Array(n),hist=new Uint32Array(256),a=d.data;for(let i=0;i<n;i++){let j=i*4;g[i]=(77*a[j]+150*a[j+1]+29*a[j+2])>>8;hist[g[i]]++;}let lo=0,hi=255,sum=0;while(lo<255&&(sum+=hist[lo])<n*.02)lo++;sum=0;while(hi>0&&(sum+=hist[hi])<n*.02)hi--;const gain=255/Math.max(20,hi-lo);let integral=null;if(mode==='local'){integral=new Float64Array((w+1)*(h+1));for(let y=0;y<h;y++){let row=0;for(let x=0;x<w;x++){row+=g[y*w+x];integral[(y+1)*(w+1)+x+1]=integral[y*(w+1)+x+1]+row;}}}const radius=Math.max(8,Math.round(Math.min(w,h)/35));for(let y=0;y<h;y++)for(let x=0;x<w;x++){const i=y*w+x;let z=g[i];if(mode==='stretch')z=(z-lo)*gain;else if(mode==='sharp'){if(x>0&&x<w-1&&y>0&&y<h-1)z=2*z-(g[i-1]+g[i+1]+g[i-w]+g[i+w])/4;z=(z-lo)*gain;}else{const x0=Math.max(0,x-radius),x1=Math.min(w,x+radius+1),y0=Math.max(0,y-radius),y1=Math.min(h,y+radius+1),p=w+1;const mean=(integral[y1*p+x1]-integral[y0*p+x1]-integral[y1*p+x0]+integral[y0*p+x0])/((x1-x0)*(y1-y0));z=z<mean-7?0:255;}a[i*4]=a[i*4+1]=a[i*4+2]=z;}return d;}
+// Recovery operates on bounded crops; no image leaves the device.
+function recoverTransform(d,mode){const {width:w,height:h,data:a}=d,n=w*h,g=new Uint8Array(n);for(let i=0;i<n;i++){const j=i*4;g[i]=mode==='red'?a[j]:mode==='green'?a[j+1]:mode==='blue'?a[j+2]:(77*a[j]+150*a[j+1]+29*a[j+2])>>8;}
+if(mode==='clahe'){const step=64,nx=Math.ceil(w/step),ny=Math.ceil(h/step),maps=[];for(let ty=0;ty<ny;ty++)for(let tx=0;tx<nx;tx++){const hist=new Uint32Array(256);let count=0;for(let y=ty*step;y<Math.min(h,(ty+1)*step);y++)for(let x=tx*step;x<Math.min(w,(tx+1)*step);x++){hist[g[y*w+x]]++;count++;}const cap=Math.max(1,Math.ceil(count/256*3));let excess=0;for(let k=0;k<256;k++)if(hist[k]>cap){excess+=hist[k]-cap;hist[k]=cap;}let sum=0;const map=new Uint8Array(256);for(let k=0;k<256;k++){sum+=hist[k]+excess/256;map[k]=Math.round(255*sum/count);}maps.push(map);}for(let y=0;y<h;y++)for(let x=0;x<w;x++){const fx=Math.max(0,Math.min(nx-1,x/step-.5)),fy=Math.max(0,Math.min(ny-1,y/step-.5)),ix=Math.floor(fx),iy=Math.floor(fy),jx=Math.min(nx-1,ix+1),jy=Math.min(ny-1,iy+1),u=fx-ix,v=fy-iy,i=y*w+x,z=g[i];g[i]=(1-v)*((1-u)*maps[iy*nx+ix][z]+u*maps[iy*nx+jx][z])+v*((1-u)*maps[jy*nx+ix][z]+u*maps[jy*nx+jx][z]);}}
+if(mode==='deblur'){const b=g.slice();for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){const i=y*w+x;g[i]=Math.max(0,Math.min(255,2.5*b[i]-.375*(b[i-1]+b[i+1]+b[i-w]+b[i+w])));}}
+for(let i=0;i<n;i++)a[i*4]=a[i*4+1]=a[i*4+2]=g[i];return d;}
+const recoveryRegions=[[.68,0,.30,.36],[.72,.03,.23,.29],[.55,0,.45,.5],[.25,.25,.5,.5],[0,0,.5,.5],[.5,.5,.5,.5],[0,.5,.5,.5]];
+
+let frame=0;
+const regions=[[.32,.32,.36,.36],[.25,.25,.5,.5],[.12,.12,.76,.76],[0,0,1,1],[0,0,.6,.6],[.4,0,.6,.6],[0,.4,.6,.6],[.4,.4,.6,.6],[.2,0,.6,.6],[.2,.4,.6,.6]];
+async function scan(src,w,h,deep,token){if(!w||!h||token!==epoch)return false;
+if(native&&(deep||frame%4===0)){try{const r=await native.detect(src);if(validQR(r[0]?.rawValue)&&token===epoch){found(r[0].rawValue,'BarcodeDetector');return true;}}catch{}}
+if(deep&&w*h<=24000000&&w<=8192&&h<=8192){canvas.width=w;canvas.height=h;ctx.drawImage(src,0,0);const hit=await decode(ctx.getImageData(0,0,w,h),token);if(hit&&token===epoch){found(...hit);return true;}}
+const f=frame++;const center=[.2,.2,.6,.6];
+const jobs=deep?[
+ ...[[0,0,1,1],...regions].map(r=>({r,scale:1,mode:'raw'})),
+ ...[[0,0,.5,.5],[.5,0,.5,.5],[0,.5,.5,.5],[.5,.5,.5,.5],[.25,.25,.5,.5]].map(r=>({r,scale:1,mode:'raw'})),
+ ...recoveryRegions.flatMap(r=>['raw','clahe','red','green','blue','deblur'].map(mode=>({r,scale:2.5,mode}))),
+ ...regions.flatMap(r=>['raw','stretch','sharp','local'].map(mode=>({r,scale:2,mode})))
+]:[{r:center,scale:1,mode:'raw'},{r:regions[f%regions.length],scale:1.5,mode:['raw','stretch','sharp','local'][Math.floor(f/regions.length)%4]}];
+for(const {r:[x,y,rw,rh],scale,mode} of jobs){if(token!==epoch)return false;const sw=Math.max(1,Math.round(w*rw)),sh=Math.max(1,Math.round(h*rh));const factor=Math.min(scale,(deep?3200:2200)/Math.max(sw,sh));const cw=Math.max(1,Math.round(sw*factor)),ch=Math.max(1,Math.round(sh*factor)),pad=Math.max(12,Math.round(Math.min(cw,ch)*.04));canvas.width=cw+2*pad;canvas.height=ch+2*pad;ctx.fillStyle='white';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.imageSmoothingEnabled=true;ctx.imageSmoothingQuality='high';ctx.drawImage(src,Math.round(w*x),Math.round(h*y),sw,sh,pad,pad,cw,ch);const d=ctx.getImageData(0,0,canvas.width,canvas.height);if(['clahe','red','green','blue','deblur'].includes(mode))recoverTransform(d,mode);else if(mode!=='raw')enhance(d,mode);if(native&&mode==='raw'){try{const hits=await native.detect(canvas);if(validQR(hits[0]?.rawValue)&&token===epoch){found(hits[0].rawValue,'BarcodeDetector');return true;}}catch{}}const result=await decode(d,token);if(result&&token===epoch){found(...result);return true;}await new Promise(r=>setTimeout(r,0));}return false;}
+// One inexpensive attempt per fresh frame; periodically escalate to the original precision pipeline.
+
+// Independent precision lane; no frame queue and no personal data logging.
+let precisionWorker=null, precisionBusy=false, precisionSerial=0, precisionJob=0;
+function initPrecision(){
+ if(!window.Worker||!window.OffscreenCanvas||!window.createImageBitmap)return;
+ const source=`
+ let wasm=null;try{importScripts(${JSON.stringify(new URL('jsQR.js',base).href)})}catch{}
+ ${validQR.toString()}
+ const ready=import(${JSON.stringify(new URL('zxing/es/reader/index.js',base).href)}).then(async m=>{m.setZXingModuleOverrides({locateFile:(p,pre)=>p.endsWith('.wasm')?${JSON.stringify(new URL('zxing/zxing_reader.wasm',base).href)}:pre+p});await m.getZXingModule();wasm=m;}).catch(()=>{});
+ ${enhance.toString()}
+ ${recoverTransform.toString()}
+ const recoveryRegions=${JSON.stringify([[.68,0,.30,.36],[.72,.03,.23,.29],[.55,0,.45,.5],[.25,.25,.5,.5],[0,0,.5,.5],[.5,.5,.5,.5],[0,.5,.5,.5]])};
+ const c=new OffscreenCanvas(1,1),ctx=c.getContext('2d',{willReadFrequently:true});
+ onmessage=async({data:{bitmap,token,id,phase,recovery}})=>{let hit=null;try{
+ const w=bitmap.width,h=bitmap.height;
+ const regions=[[.2,.2,.6,.6],[0,0,1,1],[.32,.32,.36,.36],[.12,.12,.76,.76],[0,0,.6,.6],[.4,0,.6,.6],[0,.4,.6,.6],[.4,.4,.6,.6]];
+ const jobs=recovery&&phase%2===0?[[recoveryRegions[Math.floor(phase/2)%recoveryRegions.length],['raw','clahe','red','green','blue','deblur'][Math.floor(phase/2/recoveryRegions.length)%6]]]:[[regions[0],'raw'],[regions[phase%regions.length],['raw','stretch','sharp','local'][Math.floor(phase/regions.length)%4]]];
+ for(const [[x,y,rw,rh],mode] of jobs){const sw=Math.round(w*rw),sh=Math.round(h*rh),f=Math.min(recovery?2.5:1.5,2200/Math.max(sw,sh)),cw=Math.max(1,Math.round(sw*f)),ch=Math.max(1,Math.round(sh*f)),p=16;c.width=cw+2*p;c.height=ch+2*p;ctx.fillStyle='white';ctx.fillRect(0,0,c.width,c.height);ctx.drawImage(bitmap,Math.round(w*x),Math.round(h*y),sw,sh,p,p,cw,ch);const d=ctx.getImageData(0,0,c.width,c.height);if(['clahe','red','green','blue','deblur'].includes(mode))recoverTransform(d,mode);else if(mode!=='raw')enhance(d,mode);
+ if(wasm){try{const r=await wasm.readBarcodes(d,{formats:['QRCode'],tryHarder:true,tryRotate:true,tryInvert:true,maxNumberOfSymbols:1});if(validQR(r[0]?.text)&&!r[0].error){hit=r[0].text;break}}catch{}}
+ if(self.jsQR){const r=self.jsQR(d.data,d.width,d.height,{inversionAttempts:'attemptBoth'});if(validQR(r?.data)){hit=r.data;break}}
+ }
+ }catch{}finally{bitmap.close();postMessage({token,id,hit})}};
+ `;
+ try{const url=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));precisionWorker=new Worker(url);URL.revokeObjectURL(url);precisionWorker.onmessage=({data})=>{if(data.id!==precisionJob)return;precisionBusy=false;if(data.hit&&data.token===epoch)found(data.hit,'Precision Worker');};precisionWorker.onerror=()=>{precisionWorker?.terminate();precisionWorker=null;precisionBusy=false;};}catch{precisionWorker=null;}
+}
+initPrecision();
+async function submitPrecision(token){if(!precisionWorker||precisionBusy||token!==epoch)return;precisionBusy=true;const id=++precisionJob;try{const bitmap=await createImageBitmap(v);if(token!==epoch||!precisionWorker){bitmap.close();precisionBusy=false;return;}precisionWorker.postMessage({bitmap,token,id,phase:precisionSerial++,recovery:performance.now()-started>1500},[bitmap]);}catch{precisionBusy=false;}}
+let started=0,liveCount=0,lastVideoTime=-1;
+async function quick(token){
+ const w=v.videoWidth,h=v.videoHeight;if(!w||!h)return false;
+ if(native){try{const hits=await native.detect(v);if(validQR(hits[0]?.rawValue)&&token===epoch){found(hits[0].rawValue,'BarcodeDetector');return true;}}catch{}}
+ if(token!==epoch)return false;
+ const r=liveCount%3===0?[0,0,1,1]:[.18,.18,.64,.64];
+ const sw=Math.round(w*r[2]),sh=Math.round(h*r[3]),f=Math.min(1,(liveCount%5===0?1920:1280)/Math.max(sw,sh));
+ canvas.width=Math.max(1,Math.round(sw*f));canvas.height=Math.max(1,Math.round(sh*f));
+ ctx.drawImage(v,Math.round(w*r[0]),Math.round(h*r[1]),sw,sh,0,0,canvas.width,canvas.height);
+ const result=await decode(ctx.getImageData(0,0,canvas.width,canvas.height),token,true);
+ if(result&&token===epoch){found(...result);return true;}return false;
+}
+async function loop(token){if(token!==epoch)return;
+ if(!busy&&v.readyState>=2&&v.currentTime!==lastVideoTime){busy=true;lastVideoTime=v.currentTime;liveCount++;
+ try{const hit=await quick(token);if(!hit&&token===epoch&&performance.now()-started>500&&liveCount%3===0){if(precisionWorker)submitPrecision(token);if(liveCount%6===0)await scan(v,v.videoWidth,v.videoHeight,false,token);}}catch{}finally{busy=false;}}
+ if(token===epoch)timer=setTimeout(()=>loop(token),16);
+}
+$('start').onclick=async()=>{stop();reset();const token=epoch;$('start').disabled=true;try{const id='';const s=await navigator.mediaDevices.getUserMedia({audio:false,video:{...(id?{deviceId:{exact:id}}:{facingMode:{ideal:'environment'}}),width:{ideal:3840},height:{ideal:2160},frameRate:{ideal:30}}}).catch(e=>{if(e.name!=='OverconstrainedError')throw e;return navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:'environment'}}});});if(token!==epoch){s.getTracks().forEach(t=>t.stop());return;}stream=s;track=s.getVideoTracks()[0];v.playsInline=true;v.muted=true;v.defaultMuted=true;v.setAttribute('webkit-playsinline','');v.srcObject=s;$('preview').hidden=false;await v.play();if(token!==epoch)return;const c=track.getCapabilities?.()||{};if(c.focusMode?.includes('continuous'))try{await track.applyConstraints({advanced:[{focusMode:'continuous'}]})}catch{}if(token!==epoch)return;status('Đang quét. Giữ thẻ rõ nét, tránh lóa.');started=performance.now();liveCount=0;lastVideoTime=-1;loop(token);}catch(e){if(token===epoch){stop();status('Lỗi camera: '+e.message);}}};
+async function photo(e){const f=e.target.files[0];e.target.value='';if(!f)return;stop();reset();const token=epoch;const url=URL.createObjectURL(f);status('Đang phân tích ảnh, vui lòng đợi…');try{while(busy&&token===epoch)await new Promise(r=>setTimeout(r,100));if(token!==epoch)return;busy=true;const img=new Image();img.src=url;await img.decode();if(!await scan(img,img.naturalWidth,img.naturalHeight,true,token)&&token===epoch)status('Không đọc được QR. Thử ảnh rõ nét hơn hoặc cắt gần mã QR.');}catch(e){if(token===epoch)status('Lỗi ảnh: '+e.message);}finally{busy=false;URL.revokeObjectURL(url);}}
+$('photo').onchange=photo;$('capture').onchange=photo;addEventListener('pagehide',()=>{stop();reset();});
+</script></html>
